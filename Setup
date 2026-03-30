@@ -1,0 +1,490 @@
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+
+# =========================================================
+# REVISED MONTE CARLO MULTI-SCENARIO SECTION 5 SCRIPT
+# =========================================================
+
+torch.manual_seed(42)
+np.random.seed(42)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Running revised Monte Carlo stabilization on device: {device}")
+
+# ---------------------------------------------------------
+# 1. BASE NETWORK
+# ---------------------------------------------------------
+NUM_NODES = 8
+NUM_COMMODITIES = 3
+
+edges = [
+    (0, 1), (0, 2),
+    (1, 2), (1, 3), (1, 4),
+    (2, 4), (2, 5),
+    (3, 6),
+    (4, 3), (4, 6), (4, 7),
+    (5, 4), (5, 7),
+    (6, 7)
+]
+NUM_EDGES = len(edges)
+
+B = torch.zeros((NUM_NODES, NUM_EDGES), dtype=torch.float32, device=device)
+for e, (u, v) in enumerate(edges):
+    B[u, e] = -1.0
+    B[v, e] = 1.0
+
+baseline_capacities = torch.tensor(
+    [18, 16, 10, 12, 10, 14, 12, 10, 8, 12, 10, 8, 12, 18],
+    dtype=torch.float32,
+    device=device
+)
+
+commodities = [
+    (0, 7, 6.0),
+    (0, 6, 5.0),
+    (2, 7, 4.0),
+]
+
+b_list = []
+for (s, t, d) in commodities:
+    b = torch.zeros(NUM_NODES, dtype=torch.float32, device=device)
+    b[s] = -d
+    b[t] = d
+    b_list.append(b)
+b_tensor = torch.stack(b_list, dim=1)
+
+# ---------------------------------------------------------
+# 2. HELPER FUNCTIONS
+# ---------------------------------------------------------
+def build_random_costs():
+    return torch.rand((NUM_EDGES, NUM_COMMODITIES), device=device) * 4.0 + 1.0
+
+def routing_cost(x, routing_costs):
+    return torch.sum(routing_costs * x)
+
+def capacity_violation(x, capacities):
+    total_flow = torch.sum(x, dim=1)
+    viol = torch.relu(total_flow - capacities)
+    return torch.sum(viol ** 2)
+
+def flow_violation(x):
+    residual = B @ x - b_tensor
+    return torch.sum(residual ** 2)
+
+def nonneg_violation(x):
+    return torch.sum(torch.relu(-x) ** 2)
+
+def feasibility_report(x, capacities, tol=1e-2):
+    with torch.no_grad():
+        cap_res = torch.relu(torch.sum(x, dim=1) - capacities)
+        flow_res = B @ x - b_tensor
+        feasible = (
+            cap_res.max().item() <= tol and
+            torch.abs(flow_res).max().item() <= tol and
+            x.min().item() >= -tol
+        )
+        return {
+            "feasible": feasible,
+            "max_capacity_residual": cap_res.max().item(),
+            "max_flow_residual": torch.abs(flow_res).max().item(),
+            "min_flow": x.min().item()
+        }
+
+def total_capacity_usage(x):
+    return torch.sum(x, dim=1)
+
+def summarize_metric(values):
+    arr = np.array(values, dtype=float)
+    finite_arr = arr[np.isfinite(arr)]
+    if len(finite_arr) == 0:
+        return np.nan, np.nan
+    if len(finite_arr) == 1:
+        return np.mean(finite_arr), 0.0
+    return np.mean(finite_arr), np.std(finite_arr, ddof=1)
+
+# ---------------------------------------------------------
+# 3. DISRUPTION OPERATORS
+# ---------------------------------------------------------
+def apply_disruption(capacities, scenario):
+    c_tilde = capacities.clone()
+
+    if scenario == "geopolitical":
+        shocked_edges = np.random.choice(NUM_EDGES, size=max(3, NUM_EDGES // 4), replace=False)
+        for e in shocked_edges:
+            factor = np.random.uniform(0.35, 0.70)
+            c_tilde[e] *= factor
+
+    elif scenario == "climate":
+        shocked_edges = np.random.choice(NUM_EDGES, size=max(2, NUM_EDGES // 6), replace=False)
+        for e in shocked_edges:
+            c_tilde[e] = np.random.uniform(0.2, 1.0)
+
+    elif scenario == "mixed":
+        shocked_edges = np.random.choice(NUM_EDGES, size=max(4, NUM_EDGES // 3), replace=False)
+        split = len(shocked_edges) // 2
+        degrade_edges = shocked_edges[:split]
+        fail_edges = shocked_edges[split:]
+
+        for e in degrade_edges:
+            factor = np.random.uniform(0.30, 0.65)
+            c_tilde[e] *= factor
+        for e in fail_edges:
+            c_tilde[e] = np.random.uniform(0.1, 0.8)
+    else:
+        raise ValueError(f"Unknown scenario: {scenario}")
+
+    return c_tilde
+
+# ---------------------------------------------------------
+# 4. BENCHMARK DISRUPTED CONTINUOUS OPTIMUM x*
+# ---------------------------------------------------------
+def compute_benchmark_optimum(c_tilde, routing_costs, steps=4000, lr=0.05):
+    x_star = torch.rand((NUM_EDGES, NUM_COMMODITIES), device=device, requires_grad=True)
+    optimizer = torch.optim.Adam([x_star], lr=lr)
+
+    lambda_cap = 700.0
+    lambda_flow = 700.0
+    lambda_nonneg = 250.0
+
+    for _ in range(steps):
+        optimizer.zero_grad()
+
+        J = routing_cost(x_star, routing_costs)
+        Phi_cap = capacity_violation(x_star, c_tilde)
+        Phi_flow = flow_violation(x_star)
+        Phi_nonneg = nonneg_violation(x_star)
+
+        loss = J + lambda_cap * Phi_cap + lambda_flow * Phi_flow + lambda_nonneg * Phi_nonneg
+        loss.backward()
+        optimizer.step()
+
+        with torch.no_grad():
+            x_star.clamp_(min=0.0)
+
+    x_star_final = x_star.detach().clone()
+    J_star = routing_cost(x_star_final, routing_costs).item()
+    report = feasibility_report(x_star_final, c_tilde, tol=1e-2)
+
+    return x_star_final, J_star, report
+
+# ---------------------------------------------------------
+# 5. RAW DISRUPTED STATE
+# ---------------------------------------------------------
+def initialize_raw_state(c_tilde):
+    x_raw = torch.rand((NUM_EDGES, NUM_COMMODITIES), device=device) * 4.0
+
+    stressed_edges = torch.argsort(c_tilde)[:max(3, NUM_EDGES // 4)]
+    with torch.no_grad():
+        for e in stressed_edges:
+            x_raw[e, :] += np.random.uniform(1.5, 3.5)
+
+    return x_raw
+
+# ---------------------------------------------------------
+# 6. GEOMETRY-DRIVEN STABILIZATION
+# ---------------------------------------------------------
+def stabilize_flow(x_init, c_tilde, routing_costs, steps=4000, lr=0.025):
+    x_hat = x_init.clone().detach().requires_grad_(True)
+    optimizer = torch.optim.Adam([x_hat], lr=lr)
+
+    lambda_cap = 500.0
+    lambda_flow = 600.0
+    lambda_nonneg = 200.0
+
+    history = {
+        "cost": [],
+        "cap_violation": [],
+        "flow_violation": [],
+        "loss": [],
+        "delta_pen": []
+    }
+
+    for t in range(steps):
+        optimizer.zero_grad()
+
+        J = routing_cost(x_hat, routing_costs)
+        Phi_cap = capacity_violation(x_hat, c_tilde)
+        Phi_flow = flow_violation(x_hat)
+        Phi_nonneg = nonneg_violation(x_hat)
+
+        Psi = J + lambda_cap * Phi_cap + lambda_flow * Phi_flow + lambda_nonneg * Phi_nonneg
+        Psi.backward()
+
+        with torch.no_grad():
+            # Exploration only in early stage
+            if t < int(0.7 * steps):
+                noise_scale = 0.02 / np.sqrt(t + 1.0)
+                x_hat.grad += noise_scale * torch.randn_like(x_hat.grad)
+
+        optimizer.step()
+
+        with torch.no_grad():
+            x_hat.clamp_(min=0.0)
+
+        history["cost"].append(J.item())
+        history["cap_violation"].append(Phi_cap.item())
+        history["flow_violation"].append(Phi_flow.item())
+        history["loss"].append(Psi.item())
+
+    x_hat_final = x_hat.detach().clone()
+    J_hat = routing_cost(x_hat_final, routing_costs).item()
+    report = feasibility_report(x_hat_final, c_tilde, tol=1e-2)
+
+    return x_hat_final, J_hat, report, history
+
+# ---------------------------------------------------------
+# 7. SINGLE-TRIAL EXPERIMENT
+# ---------------------------------------------------------
+def run_single_trial(scenario, seed=None, beta_metric=10.0):
+    if seed is not None:
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+
+    routing_costs = build_random_costs()
+    c_tilde = apply_disruption(baseline_capacities, scenario=scenario)
+
+    # Benchmark
+    x_star, J_star, report_star = compute_benchmark_optimum(c_tilde, routing_costs)
+
+    # Raw disrupted state
+    x_raw = initialize_raw_state(c_tilde)
+    J_raw = routing_cost(x_raw, routing_costs).item()
+    Phi_cap_raw = capacity_violation(x_raw, c_tilde).item()
+    Phi_flow_raw = flow_violation(x_raw).item()
+
+    # Stabilized state
+    x_hat, J_hat, report_hat, history = stabilize_flow(x_raw, c_tilde, routing_costs)
+
+    Phi_cap_hat = capacity_violation(x_hat, c_tilde).item()
+    Phi_flow_hat = flow_violation(x_hat).item()
+
+    # Strict Resilience Delta
+    Delta_R = (J_hat - J_star) / J_star if report_hat["feasible"] and J_star > 0 else np.inf
+
+    # Penalized Resilience Delta
+    Delta_R_pen = (
+        J_hat + beta_metric * (Phi_cap_hat + Phi_flow_hat) - J_star
+    ) / J_star if J_star > 0 else np.inf
+
+    # Recovery Fraction
+    denom = J_raw - J_star
+    Gamma_R = (J_raw - J_hat) / denom if abs(denom) > 1e-12 else np.nan
+
+    result = {
+        "scenario": scenario,
+        "J_star": J_star,
+        "J_raw": J_raw,
+        "J_hat": J_hat,
+        "Phi_cap_raw": Phi_cap_raw,
+        "Phi_flow_raw": Phi_flow_raw,
+        "Phi_cap_hat": Phi_cap_hat,
+        "Phi_flow_hat": Phi_flow_hat,
+        "Delta_R": Delta_R,
+        "Delta_R_pen": Delta_R_pen,
+        "Gamma_R": Gamma_R,
+        "x_star_feasible": report_star["feasible"],
+        "x_hat_feasible": report_hat["feasible"],
+        "x_star_cap_resid": report_star["max_capacity_residual"],
+        "x_star_flow_resid": report_star["max_flow_residual"],
+        "x_hat_cap_resid": report_hat["max_capacity_residual"],
+        "x_hat_flow_resid": report_hat["max_flow_residual"],
+        "history": history,
+        "c_tilde": c_tilde.detach().cpu().numpy(),
+        "edge_usage_star": total_capacity_usage(x_star).detach().cpu().numpy(),
+        "edge_usage_hat": total_capacity_usage(x_hat).detach().cpu().numpy()
+    }
+    return result
+
+# ---------------------------------------------------------
+# 8. MONTE CARLO WRAPPER
+# ---------------------------------------------------------
+def run_monte_carlo(scenarios, n_trials=20, base_seed=100):
+    all_results = []
+
+    for scenario_idx, scenario in enumerate(scenarios):
+        print(f"\n=== Scenario: {scenario} ===")
+        for trial in range(n_trials):
+            seed = base_seed + 1000 * scenario_idx + trial
+            result = run_single_trial(scenario=scenario, seed=seed)
+            all_results.append(result)
+
+            delta_str = result["Delta_R"]
+            delta_str_disp = f"{delta_str:.4f}" if np.isfinite(delta_str) else "inf"
+
+            print(
+                f"Trial {trial+1:02d}/{n_trials} | "
+                f"J*= {result['J_star']:.4f} | "
+                f"J_hat= {result['J_hat']:.4f} | "
+                f"Delta_R= {delta_str_disp} | "
+                f"Delta_R_pen= {result['Delta_R_pen']:.4f} | "
+                f"Gamma_R= {result['Gamma_R']:.4f} | "
+                f"Feas(hat)= {result['x_hat_feasible']}"
+            )
+
+    return all_results
+
+# ---------------------------------------------------------
+# 9. RUN STUDY
+# ---------------------------------------------------------
+scenarios = ["geopolitical", "climate", "mixed"]
+N_TRIALS = 20
+
+results = run_monte_carlo(scenarios, n_trials=N_TRIALS)
+
+# ---------------------------------------------------------
+# 10. AGGREGATE RESULTS
+# ---------------------------------------------------------
+summary = {}
+
+for scenario in scenarios:
+    sub = [r for r in results if r["scenario"] == scenario]
+
+    delta_vals = [r["Delta_R"] for r in sub]
+    delta_pen_vals = [r["Delta_R_pen"] for r in sub]
+    gamma_vals = [r["Gamma_R"] for r in sub]
+    jstar_vals = [r["J_star"] for r in sub]
+    jhat_vals = [r["J_hat"] for r in sub]
+    cap_res_vals = [r["x_hat_cap_resid"] for r in sub]
+    flow_res_vals = [r["x_hat_flow_resid"] for r in sub]
+    feasible_rate = np.mean([1.0 if r["x_hat_feasible"] else 0.0 for r in sub])
+
+    delta_mean, delta_std = summarize_metric(delta_vals)
+    delta_pen_mean, delta_pen_std = summarize_metric(delta_pen_vals)
+    gamma_mean, gamma_std = summarize_metric(gamma_vals)
+    jstar_mean, jstar_std = summarize_metric(jstar_vals)
+    jhat_mean, jhat_std = summarize_metric(jhat_vals)
+    cap_res_mean, cap_res_std = summarize_metric(cap_res_vals)
+    flow_res_mean, flow_res_std = summarize_metric(flow_res_vals)
+
+    summary[scenario] = {
+        "Delta_R_mean": delta_mean,
+        "Delta_R_std": delta_std,
+        "Delta_R_pen_mean": delta_pen_mean,
+        "Delta_R_pen_std": delta_pen_std,
+        "Gamma_R_mean": gamma_mean,
+        "Gamma_R_std": gamma_std,
+        "J_star_mean": jstar_mean,
+        "J_star_std": jstar_std,
+        "J_hat_mean": jhat_mean,
+        "J_hat_std": jhat_std,
+        "cap_res_mean": cap_res_mean,
+        "cap_res_std": cap_res_std,
+        "flow_res_mean": flow_res_mean,
+        "flow_res_std": flow_res_std,
+        "feasible_rate": feasible_rate
+    }
+
+# ---------------------------------------------------------
+# 11. PRINT SUMMARY
+# ---------------------------------------------------------
+print("\n" + "=" * 78)
+print("REVISED MONTE CARLO MULTI-SCENARIO SUMMARY")
+print("=" * 78)
+
+for scenario in scenarios:
+    s = summary[scenario]
+    print(f"\nScenario: {scenario}")
+    print(f"  Mean J(x*)          = {s['J_star_mean']:.6f} ± {s['J_star_std']:.6f}")
+    print(f"  Mean J(x_hat)       = {s['J_hat_mean']:.6f} ± {s['J_hat_std']:.6f}")
+    print(f"  Mean Delta_R        = {s['Delta_R_mean']:.6f} ± {s['Delta_R_std']:.6f}")
+    print(f"  Mean Delta_R_pen    = {s['Delta_R_pen_mean']:.6f} ± {s['Delta_R_pen_std']:.6f}")
+    print(f"  Mean Gamma_R        = {s['Gamma_R_mean']:.6f} ± {s['Gamma_R_std']:.6f}")
+    print(f"  Mean cap residual   = {s['cap_res_mean']:.6e} ± {s['cap_res_std']:.6e}")
+    print(f"  Mean flow residual  = {s['flow_res_mean']:.6e} ± {s['flow_res_std']:.6e}")
+    print(f"  Feasibility Rate    = {s['feasible_rate']:.2%}")
+
+# ---------------------------------------------------------
+# 12. PLOT: STRICT VS PENALIZED DELTA
+# ---------------------------------------------------------
+scenario_labels = scenarios
+delta_means = [summary[s]["Delta_R_mean"] for s in scenario_labels]
+delta_stds = [summary[s]["Delta_R_std"] for s in scenario_labels]
+delta_pen_means = [summary[s]["Delta_R_pen_mean"] for s in scenario_labels]
+delta_pen_stds = [summary[s]["Delta_R_pen_std"] for s in scenario_labels]
+
+x = np.arange(len(scenario_labels))
+width = 0.36
+
+plt.figure(figsize=(10, 5))
+plt.bar(x - width/2, delta_means, width=width, yerr=delta_stds, capsize=5, label=r'Mean strict $\Delta_R$')
+plt.bar(x + width/2, delta_pen_means, width=width, yerr=delta_pen_stds, capsize=5, label=r'Mean penalized $\Delta_R$')
+plt.xticks(x, scenario_labels)
+plt.ylabel('Metric value')
+plt.title('Strict vs Penalized Resilience Delta Across Scenarios')
+plt.grid(True, axis='y')
+plt.legend()
+plt.tight_layout()
+plt.show()
+
+# ---------------------------------------------------------
+# 13. PLOT: GAMMA_R
+# ---------------------------------------------------------
+gamma_means = [summary[s]["Gamma_R_mean"] for s in scenario_labels]
+gamma_stds = [summary[s]["Gamma_R_std"] for s in scenario_labels]
+
+plt.figure(figsize=(10, 5))
+plt.bar(x, gamma_means, yerr=gamma_stds, capsize=5)
+plt.xticks(x, scenario_labels)
+plt.ylabel(r'$\Gamma_R$')
+plt.title('Recovery Fraction Across Disruption Scenarios')
+plt.grid(True, axis='y')
+plt.tight_layout()
+plt.show()
+
+# ---------------------------------------------------------
+# 14. PLOT: HISTOGRAMS OF PENALIZED DELTA
+# ---------------------------------------------------------
+plt.figure(figsize=(12, 4))
+for idx, scenario in enumerate(scenarios):
+    plt.subplot(1, len(scenarios), idx + 1)
+    vals = [r["Delta_R_pen"] for r in results if r["scenario"] == scenario and np.isfinite(r["Delta_R_pen"])]
+    plt.hist(vals, bins=8)
+    plt.title(f"{scenario}\nPenalized Resilience Delta")
+    plt.xlabel(r'$\Delta_R^{\mathrm{pen}}$')
+    plt.ylabel('Frequency')
+    plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+# ---------------------------------------------------------
+# 15. PLOT: REPRESENTATIVE TRAJECTORIES
+# ---------------------------------------------------------
+plt.figure(figsize=(12, 4))
+for idx, scenario in enumerate(scenarios):
+    rep = next(r for r in results if r["scenario"] == scenario)
+    plt.subplot(1, len(scenarios), idx + 1)
+    plt.plot(rep["history"]["cap_violation"], label='Cap. violation')
+    plt.plot(rep["history"]["flow_violation"], label='Flow violation')
+    plt.title(f"{scenario}\nRepresentative stabilization")
+    plt.xlabel('Iteration')
+    plt.ylabel('Violation')
+    plt.grid(True)
+    if idx == 0:
+        plt.legend()
+plt.tight_layout()
+plt.show()
+
+# ---------------------------------------------------------
+# 16. PLOT: EDGE USAGE COMPARISON
+# ---------------------------------------------------------
+for scenario in scenarios:
+    rep = next(r for r in results if r["scenario"] == scenario)
+
+    disrupted_caps = rep["c_tilde"]
+    edge_usage_star = rep["edge_usage_star"]
+    edge_usage_hat = rep["edge_usage_hat"]
+
+    plt.figure(figsize=(11, 4))
+    idxs = np.arange(NUM_EDGES)
+    width = 0.28
+    plt.bar(idxs - width, disrupted_caps, width=width, label='Disrupted capacity')
+    plt.bar(idxs, edge_usage_star, width=width, label=r'Benchmark $x^*$')
+    plt.bar(idxs + width, edge_usage_hat, width=width, label=r'Stabilized $\hat{x}$')
+    plt.xlabel('Edge index')
+    plt.ylabel('Total edge flow')
+    plt.title(f'Capacity Geometry: {scenario} scenario')
+    plt.grid(True, axis='y')
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
